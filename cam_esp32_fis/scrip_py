@@ -10,18 +10,18 @@ ser.dtr = False
 ser.rts = False
 ser.open()
 
-time.sleep(2)  # Wait for the serial connection to initialize
+time.sleep(2)  
 ser.reset_input_buffer()
 ser.write(b'C');
 
 for i in range(10):
     rand = ser.readline()
     print(rand)
-    if rand.startswith(b'IMG:'):  # Check if the line starts with the expected prefix
+    if rand.startswith(b'IMG:'):  
         break
 
-lungime = int(rand[4:].strip())  # Extract the length from the received line
-date = ser.read(lungime)  # Read the specified number of bytes
+lungime = int(rand[4:].strip())  
+date = ser.read(lungime)  
 print(len(date))
 print(lungime)
 with open("poza.jpg", "wb") as f:
