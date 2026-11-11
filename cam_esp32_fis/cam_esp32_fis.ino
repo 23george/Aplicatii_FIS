@@ -1,4 +1,8 @@
 #include <esp_camera.h>
+#include <WiFi.h>
+#include <esp_http_server.h>
+
+// --- pinii camerei (AI Thinker) ---
 #define PWDN_GPIO_NUM  32
 #define RESET_GPIO_NUM -1
 #define XCLK_GPIO_NUM  0
@@ -16,11 +20,27 @@
 #define HREF_GPIO_NUM  23
 #define PCLK_GPIO_NUM  22
 
-camera_config_t cam; 
+camera_config_t cam;              // global -> pus automat pe zero
 esp_err_t test;
+httpd_handle_t controller = NULL;
+
+// --- handler pentru /capture ---
+esp_err_t handler(httpd_req_t *req) {
+  camera_fb_t *fb = esp_camera_fb_get();
+  esp_err_t by;
+
+  if (fb == NULL) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  httpd_resp_set_type(req, "image/jpeg");
+  by = httpd_resp_send(req, (const char *)fb->buf, fb->len);  // intai trimiti
+  esp_camera_fb_return(fb);                                    // apoi returnezi
+  return by;
+}
 
 void setup() {
-  //init
   Serial.begin(921600);
   delay(1000);
   Serial.println("=== START ===");
@@ -46,8 +66,8 @@ void setup() {
   cam.pin_pwdn     = PWDN_GPIO_NUM;
   cam.pin_reset    = RESET_GPIO_NUM;
 
-  // --- ceasul senzorului ---
-  cam.xclk_freq_hz = 10000000;
+  // --- ceasul senzorului (20 MHz, la 10 MHz pozele ieseau stricate) ---
+  cam.xclk_freq_hz = 20000000;
   cam.ledc_timer   = LEDC_TIMER_0;
   cam.ledc_channel = LEDC_CHANNEL_0;
 
@@ -60,27 +80,54 @@ void setup() {
   cam.fb_count    = 2;
   cam.fb_location = CAMERA_FB_IN_PSRAM;
   cam.grab_mode   = CAMERA_GRAB_LATEST;
-  
-  test = esp_camera_init(&cam);
-  if(test != ESP_OK) {
-    Serial.printf("Eroare: 0x%x\n", test);
-    return ;
-  } else Serial.println("Camera e brici");
-  
-  esp_camera_fb_return(esp_camera_fb_get());
-  esp_camera_fb_return(esp_camera_fb_get());
-  esp_camera_fb_return(esp_camera_fb_get());
 
+  // --- pornirea camerei ---
+  test = esp_camera_init(&cam);
+  if (test != ESP_OK) {
+    Serial.printf("Eroare: 0x%x\n", test);
+    return;
+  } else Serial.println("Camera e brici");
+
+  // --- setari de culoare ---
   sensor_t *s = esp_camera_sensor_get();
+  s->set_lenc(s, 1);
+  s->set_whitebal(s, 1);
+  s->set_awb_gain(s, 1);
+  s->set_wb_mode(s, 0);
   Serial.printf("PID: 0x%x\n", s->id.PID);
+
+  // --- aruncam primele 3 cadre (senzorul isi regleaza expunerea) ---
+  for (int i = 0; i < 3; i++) {
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (fb != NULL) esp_camera_fb_return(fb);
+  }
+
+  // --- reteaua Wi-Fi proprie (parola: minim 8 caractere) ---
+  if (WiFi.softAP("CAM1", "12345678") == true) Serial.println("merje");
+  else Serial.println("nu merje");
+  Serial.println(WiFi.softAPIP());
+
+  // --- serverul HTTP ---
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  if (httpd_start(&controller, &config) == ESP_OK) Serial.println("good");
+  else Serial.println("server nu a pornit");
+
+  httpd_uri_t ruta = {};          // local -> neaparat = {}
+  ruta.uri      = "/capture";
+  ruta.method   = HTTP_GET;
+  ruta.handler  = handler;
+  ruta.user_ctx = NULL;
+  if (httpd_register_uri_handler(controller, &ruta) == ESP_OK) Serial.println("ruta /capture ok");
+  else Serial.println("ruta /capture a esuat");
 }
 
 void loop() {
-  if (Serial.available() == 0) return;     // n-a venit nimic -> ieși
+  // --- protocolul serial: Python trimite 'C', primeste IMG:<len>\n + JPEG ---
+  if (Serial.available() == 0) return;
 
-  char caract = Serial.read();             // citește caracterul primit
+  char caract = Serial.read();
 
-  if (caract == 'C') {                     // doar dacă e 'C' faci poza
+  if (caract == 'C') {
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb == NULL) return;
 
@@ -88,6 +135,5 @@ void loop() {
     Serial.write(fb->buf, fb->len);
 
     esp_camera_fb_return(fb);
-    
   }
 }
