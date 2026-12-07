@@ -1,294 +1,775 @@
-from kivy.config import Config
-# Forțăm rezoluția de telefon mobil și blocăm redimensionarea ferestrei pe PC
-Config.set('graphics', 'width', '360')
-Config.set('graphics', 'height', '740')
-Config.set('graphics', 'resizable', '0')
+import io
+import os
+import json
+import time
+import ctypes
+import threading
+import urllib.request
+from urllib.parse import urlparse
 
+# Dezactivează scalarea DPI din Windows pentru randare 1:1 fără pixelare
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+# Configurare dimensiune fixă fereastră (raport 402:874 din Figma)
+from kivy.config import Config
+Config.set('graphics', 'width', '368')
+Config.set('graphics', 'height', '800')
+Config.set('graphics', 'resizable', '0')
+Config.set('graphics', 'multisamples', '4')
+
+from PIL import Image as PILImage, ImageOps
 from kivy.app import App
 from kivy.lang import Builder
-from kivy.core.window import Window
+from kivy.clock import Clock
+from kivy.utils import get_color_from_hex
+from kivy.properties import StringProperty, BooleanProperty, ListProperty, NumericProperty
+from kivy.uix.image import Image
+from kivy.uix.widget import Widget
+from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.behaviors import ButtonBehavior
+from kivy.uix.screenmanager import Screen, SlideTransition, FadeTransition
+from kivy.graphics import Color, Line, Ellipse, RoundedRectangle
+from kivy.graphics.texture import Texture
+
+# Parametri de conexiune ESP32-CAM și opțiune debug pentru zonele de click
+ESP32_STATUS_URL = "http://192.168.4.1/status"
+ESP32_STREAM_PORT = 81
+POLL_INTERVAL_SEC = 1.0
+REQUEST_TIMEOUT_SEC = 1.2
+DEBUG_HITBOXES = False
+
+
+def resolve_asset(*candidates):
+    """Returnează primul fișier de imagine găsit din lista de variante."""
+    for name in candidates:
+        if os.path.exists(name):
+            return name
+    print(f"[ATENTIE] Nu am gasit niciunul din fisierele: {candidates}")
+    return candidates[0]
+
+
+def get_esp32_endpoints(status_url):
+    """Construiește URL-urile pentru stream-ul video și controlul LED-ului flash."""
+    parsed = urlparse(status_url)
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or "192.168.4.1"
+    return f"{scheme}://{host}:{ESP32_STREAM_PORT}/stream", f"{scheme}://{host}/flash"
+
+
+START_BG = resolve_asset('start_bg.png', 'iPhone 17 - 2.png')
+HOME_BG = resolve_asset('home_bg (1).png', 'home_bg.png', 'fundal1.png')
+CAMERA_BG = resolve_asset('camera_bg.png')
+
+
+# ==========================================
+# WIDGET-URI GRAFICE PERSONALIZATE
+# ==========================================
+
+class CrispImage(Image):
+    """Redimensionează imaginile de fundal cu Pillow (Lanczos) la rezoluția exactă a ferestrei."""
+    crisp_source = StringProperty("")
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.bind(size=self._reload_crisp, crisp_source=self._reload_crisp)
+
+    def _reload_crisp(self, *args):
+        w, h = int(self.width), int(self.height)
+        if w <= 1 or h <= 1 or not self.crisp_source or not os.path.exists(self.crisp_source):
+            return
+        pil_img = PILImage.open(self.crisp_source).convert("RGBA")
+        pil_img = pil_img.resize((w, h), PILImage.Resampling.LANCZOS)
+        pil_img = pil_img.transpose(PILImage.FLIP_TOP_BOTTOM)
+
+        tex = Texture.create(size=(w, h), colorfmt="rgba")
+        tex.blit_buffer(pil_img.tobytes(), colorfmt="rgba", bufferfmt="ubyte")
+        tex.min_filter = "linear"
+        tex.mag_filter = "linear"
+        self.texture = tex
+
+
+class HitButton(ButtonBehavior, Widget):
+    """Zonă tactilă transparentă plasată peste butoanele desenate în Figma."""
+    radius_val = ListProperty([24])
+    is_pill = BooleanProperty(False)
+    active = BooleanProperty(False)
+    debug_mode = BooleanProperty(DEBUG_HITBOXES)
+
+
+class CameraFeedWidget(FloatLayout):
+    """Afișează cadrele primite din stream-ul MJPEG într-un chenar cu colțuri rotunjite."""
+    error_mode = BooleanProperty(True)
+    corner_radius = NumericProperty(28)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._texture = None
+        self._tex_size = (0, 0)
+        self.bind(pos=self._redraw, size=self._redraw, error_mode=self._redraw)
+
+    def update_frame(self, rgba_bytes, w, h):
+        self.error_mode = False
+        if self._texture is None or self._tex_size != (w, h):
+            self._texture = Texture.create(size=(w, h), colorfmt="rgba")
+            self._texture.min_filter = "linear"
+            self._texture.mag_filter = "linear"
+            self._tex_size = (w, h)
+        self._texture.blit_buffer(rgba_bytes, colorfmt="rgba", bufferfmt="ubyte")
+        self._redraw()
+
+    def set_error(self):
+        self.error_mode = True
+        self._texture = None
+        self._tex_size = (0, 0)
+        self._redraw()
+
+    def _redraw(self, *args):
+        self.canvas.before.clear()
+        if self.width <= 10 or self.height <= 10:
+            return
+        with self.canvas.before:
+            if DEBUG_HITBOXES:
+                Color(0, 0.8, 1, 0.22)
+                RoundedRectangle(pos=self.pos, size=self.size, radius=[self.corner_radius])
+
+            if not self.error_mode and self._texture is not None:
+                Color(1, 1, 1, 1)
+                RoundedRectangle(
+                    pos=self.pos,
+                    size=self.size,
+                    radius=[self.corner_radius],
+                    texture=self._texture,
+                )
+
+
+class DynamicSoundChart(FloatLayout):
+    """Grafic animat (60 FPS) cu curbă lină pentru nivelul de zgomot citit de pe cameră."""
+    error_mode = BooleanProperty(True)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.num_points = 7
+        self.targets = []
+        self.currents = []
+        Clock.schedule_interval(self.animate, 1 / 60.0)
+        self.bind(pos=self.update_canvas, size=self.update_canvas, error_mode=self.update_canvas)
+
+    def push_value(self, normalized_level):
+        val = max(0.05, min(0.95, float(normalized_level)))
+        self.error_mode = False
+        if not self.targets:
+            self.targets = [val] * self.num_points
+            self.currents = [val] * self.num_points
+        else:
+            self.targets.pop(0)
+            self.targets.append(val)
+        self.update_canvas()
+
+    def set_error(self):
+        self.error_mode = True
+        self.targets = []
+        self.currents = []
+        self.update_canvas()
+
+    def animate(self, dt):
+        if self.error_mode or not self.targets:
+            return
+        needs_update = False
+        for i in range(self.num_points):
+            diff = self.targets[i] - self.currents[i]
+            if abs(diff) > 0.001:
+                self.currents[i] += diff * 8 * dt
+                needs_update = True
+        if needs_update:
+            self.update_canvas()
+
+    def _catmull_rom(self, coords, subdivisions=10):
+        """Interpolează punctele într-o curbă lină între valorile senzorului."""
+        smooth = []
+        n = len(coords)
+        y_min = self.y + 5
+        y_max = self.y + self.height - 5
+        for i in range(n - 1):
+            p0 = coords[max(i - 1, 0)]
+            p1 = coords[i]
+            p2 = coords[i + 1]
+            p3 = coords[min(i + 2, n - 1)]
+            for s in range(subdivisions):
+                t = s / float(subdivisions)
+                t2 = t * t
+                t3 = t2 * t
+                x = 0.5 * (
+                    (2 * p1[0])
+                    + (-p0[0] + p2[0]) * t
+                    + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+                    + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3
+                )
+                y = 0.5 * (
+                    (2 * p1[1])
+                    + (-p0[1] + p2[1]) * t
+                    + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+                    + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3
+                )
+                smooth.extend([x, max(y_min, min(y_max, y))])
+        smooth.extend([coords[-1][0], coords[-1][1]])
+        return smooth
+
+    def update_canvas(self, *args):
+        self.canvas.before.clear()
+        if self.width <= 10 or self.height <= 10:
+            return
+        with self.canvas.before:
+            if DEBUG_HITBOXES:
+                Color(0, 0.8, 1, 0.2)
+                RoundedRectangle(pos=self.pos, size=self.size, radius=[8])
+
+            if self.error_mode or len(self.currents) < 2:
+                return
+
+            Color(rgba=get_color_from_hex("#FF821C"))
+            pad_x = 6
+            step = (self.width - 2 * pad_x) / (self.num_points - 1)
+            usable_h = self.height - 12
+
+            coords = [
+                (self.x + pad_x + i * step, self.y + 6 + self.currents[i] * usable_h)
+                for i in range(self.num_points)
+            ]
+
+            Line(points=self._catmull_rom(coords), width=1.8, joint="round", cap="round")
+            for x, y in coords:
+                Ellipse(pos=(x - 3.5, y - 3.5), size=(7, 7))
+
+
+class DynamicBatteryChart(FloatLayout):
+    """Grafic animat (60 FPS) cu 5 bare rotunjite pentru istoricul nivelului bateriei."""
+    error_mode = BooleanProperty(True)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.num_bars = 5
+        self.targets = []
+        self.currents = []
+        Clock.schedule_interval(self.animate, 1 / 60.0)
+        self.bind(pos=self.update_canvas, size=self.update_canvas, error_mode=self.update_canvas)
+
+    def push_value(self, normalized_battery):
+        val = max(0.08, min(1.0, float(normalized_battery)))
+        self.error_mode = False
+        if not self.targets:
+            self.targets = [val] * self.num_bars
+            self.currents = [val] * self.num_bars
+        else:
+            self.targets.pop(0)
+            self.targets.append(val)
+        self.update_canvas()
+
+    def set_error(self):
+        self.error_mode = True
+        self.targets = []
+        self.currents = []
+        self.update_canvas()
+
+    def animate(self, dt):
+        if self.error_mode or not self.targets:
+            return
+        needs_update = False
+        for i in range(self.num_bars):
+            diff = self.targets[i] - self.currents[i]
+            if abs(diff) > 0.001:
+                self.currents[i] += diff * 6 * dt
+                needs_update = True
+        if needs_update:
+            self.update_canvas()
+
+    def update_canvas(self, *args):
+        self.canvas.before.clear()
+        if self.width <= 10 or self.height <= 10:
+            return
+        with self.canvas.before:
+            if DEBUG_HITBOXES:
+                Color(0, 0.8, 1, 0.2)
+                RoundedRectangle(pos=self.pos, size=self.size, radius=[8])
+
+            if self.error_mode or not self.currents:
+                return
+
+            gap = 8
+            bar_width = (self.width - gap * (self.num_bars - 1)) / self.num_bars
+            peak_idx = self.currents.index(max(self.currents))
+
+            for i in range(self.num_bars):
+                # Evidențiază cea mai mare bară cu portocaliu mai aprins
+                Color(rgba=get_color_from_hex("#FF821C" if i == peak_idx else "#D98236"))
+                x = self.x + i * (bar_width + gap)
+                bar_h = max(8, self.currents[i] * self.height)
+                RoundedRectangle(pos=(x, self.y), size=(bar_width, bar_h), radius=[5, 5, 2, 2])
+
+
+# ==========================================
+# ECRANELE APLICAȚIEI (LOGICA PYTHON)
+# ==========================================
+
+class StartScreen(Screen):
+    """Ecranul inițial de bun venit (Get Started)."""
+    pass
+
+
+class HomeScreen(Screen):
+    """Citește periodic datele JSON de la ESP32-CAM și actualizează textele + graficele."""
+    battery_text = StringProperty("Error23")
+    battery_font_size = NumericProperty(23)
+    sound_state_text = StringProperty("Error23")
+    noise_status_text = StringProperty("Error23")
+    voltage_text = StringProperty("Error23")
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._is_fetching = False
+        Clock.schedule_once(lambda dt: self.trigger_fetch(), 0.2)
+        Clock.schedule_interval(lambda dt: self.trigger_fetch(), POLL_INTERVAL_SEC)
+
+    def trigger_fetch(self):
+        """Pornește citirea senzorilor pe un thread separat, fără a bloca interfața."""
+        if self._is_fetching:
+            return
+        self._is_fetching = True
+        url = App.get_running_app().esp32_url
+        threading.Thread(target=self._fetch_worker, args=(url,), daemon=True).start()
+
+    def _fetch_worker(self, url):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ESP32CamApp/1.0"})
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            Clock.schedule_once(lambda dt: self._apply_sensor_data(data))
+        except Exception:
+            Clock.schedule_once(lambda dt: self._apply_error_state())
+        finally:
+            self._is_fetching = False
+
+    def _apply_sensor_data(self, data):
+        """Actualizează bateria și senzorul de zgomot pe baza răspunsului JSON."""
+        voltage = data.get("battery_voltage")
+        percent = data.get("battery_percent")
+
+        # Estimează procentul din tensiune (celulă 18650: 3.0V–4.2V) dacă lipsește din JSON
+        if percent is None and voltage is not None:
+            percent = int(max(0, min(100, round((float(voltage) - 3.0) / 1.2 * 100))))
+
+        if percent is not None:
+            pct = max(0, min(100, int(round(float(percent)))))
+            self.battery_text = f"{pct}%"
+            self.battery_font_size = 33
+            self.ids.battery_chart.push_value(pct / 100.0)
+        else:
+            self.battery_text = "Error23"
+            self.battery_font_size = 23
+            self.ids.battery_chart.set_error()
+
+        self.voltage_text = f"Voltage: {float(voltage):.1f}V" if voltage is not None else "Error23"
+
+        sound_active = data.get("sound_active")
+        sound_level = data.get("sound_level")
+
+        if sound_active is False:
+            self.sound_state_text = "Inactive"
+            self.noise_status_text = "Off"
+            self.ids.sound_chart.set_error()
+            return
+
+        if sound_level is not None:
+            lvl = max(0.0, min(100.0, float(sound_level)))
+            self.sound_state_text = "Active"
+            if lvl < 40:
+                self.noise_status_text = "OK(Quiet)"
+            elif lvl < 70:
+                self.noise_status_text = "Moderate"
+            else:
+                self.noise_status_text = "Loud!"
+            self.ids.sound_chart.push_value(lvl / 100.0)
+        else:
+            self.sound_state_text = "Error23"
+            self.noise_status_text = "Error23"
+            self.ids.sound_chart.set_error()
+
+    def _apply_error_state(self):
+        """Afișează Error23 peste tot când camera nu răspunde."""
+        self.battery_text = "Error23"
+        self.battery_font_size = 23
+        self.sound_state_text = "Error23"
+        self.noise_status_text = "Error23"
+        self.voltage_text = "Error23"
+        if "sound_chart" in self.ids:
+            self.ids.sound_chart.set_error()
+        if "battery_chart" in self.ids:
+            self.ids.battery_chart.set_error()
+
+
+class CameraScreen(Screen):
+    """Gestionează stream-ul video MJPEG și aprinderea/stingerea LED-ului flash."""
+    flash_on = BooleanProperty(False)
+    flash_feedback = StringProperty("")
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._stop_event = threading.Event()
+        self._stream_thread = None
+        self._clear_feedback_ev = None
+
+    # Pornește stream-ul doar cât timp ecranul Camera este vizibil
+    def on_enter(self, *args):
+        self.start_stream()
+
+    def on_leave(self, *args):
+        self.stop_stream()
+
+    def start_stream(self):
+        self.stop_stream()
+        self._stop_event = threading.Event()
+        self._stream_thread = threading.Thread(
+            target=self._stream_worker, args=(self._stop_event,), daemon=True
+        )
+        self._stream_thread.start()
+
+    def stop_stream(self):
+        if self._stop_event:
+            self._stop_event.set()
+
+    def reconnect_stream(self):
+        self.start_stream()
+
+    def _stream_worker(self, stop_event):
+        """Citește continuu cadre JPEG din stream-ul MJPEG al ESP32-CAM."""
+        while not stop_event.is_set():
+            app = App.get_running_app()
+            if app is None:
+                return
+            stream_url, _ = get_esp32_endpoints(app.esp32_url)
+            try:
+                req = urllib.request.Request(stream_url, headers={"User-Agent": "ESP32CamApp/1.0"})
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    buf = b""
+                    while not stop_event.is_set():
+                        chunk = resp.read(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        # Extrage fiecare cadru JPEG delimitat de markerii SOI (FFD8) și EOI (FFD9)
+                        start = buf.find(b"\xff\xd8")
+                        end = buf.find(b"\xff\xd9", start + 2) if start != -1 else -1
+                        if start != -1 and end != -1:
+                            jpg_bytes = buf[start:end + 2]
+                            buf = buf[end + 2:]
+                            self._decode_and_push(jpg_bytes)
+                        elif len(buf) > 512_000:
+                            buf = b""
+            except Exception:
+                Clock.schedule_once(lambda dt: self._set_feed_error())
+                for _ in range(15):
+                    if stop_event.is_set():
+                        return
+                    time.sleep(0.1)
+
+    def _decode_and_push(self, jpg_bytes):
+        """Decodifică un cadru JPEG, îl încadrează pe dimensiunea widget-ului și îl trimite în UI."""
+        feed = self.ids.get("camera_feed")
+        if feed is None:
+            return
+        target_w = max(64, int(feed.width))
+        target_h = max(64, int(feed.height))
+        try:
+            pil_img = PILImage.open(io.BytesIO(jpg_bytes)).convert("RGBA")
+            pil_img = ImageOps.fit(pil_img, (target_w, target_h), method=PILImage.Resampling.LANCZOS)
+            pil_img = pil_img.transpose(PILImage.FLIP_TOP_BOTTOM)
+            raw = pil_img.tobytes()
+            Clock.schedule_once(lambda dt, b=raw, w=target_w, h=target_h: feed.update_frame(b, w, h))
+        except Exception:
+            pass
+
+    def _set_feed_error(self):
+        feed = self.ids.get("camera_feed")
+        if feed is not None:
+            feed.set_error()
+
+    def toggle_flash(self):
+        """Trimite comanda HTTP de pornire/oprire pentru LED-ul flash."""
+        target_state = not self.flash_on
+        _, flash_base = get_esp32_endpoints(App.get_running_app().esp32_url)
+        url = f"{flash_base}?state={'on' if target_state else 'off'}"
+        threading.Thread(target=self._flash_worker, args=(url, target_state), daemon=True).start()
+
+    def _flash_worker(self, url, target_state):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ESP32CamApp/1.0"})
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC):
+                pass
+            Clock.schedule_once(lambda dt: self._apply_flash_result(True, target_state))
+        except Exception:
+            Clock.schedule_once(lambda dt: self._apply_flash_result(False, False))
+
+    def _apply_flash_result(self, ok, new_state):
+        if ok:
+            self.flash_on = new_state
+            self.flash_feedback = ""
+        else:
+            self.flash_on = False
+            self.flash_feedback = "Flash: Error23"
+            if self._clear_feedback_ev:
+                self._clear_feedback_ev.cancel()
+            self._clear_feedback_ev = Clock.schedule_once(lambda dt: setattr(self, 'flash_feedback', ''), 2.0)
+
+
+# ==========================================
+# DEFINIȚIA INTERFEȚEI (KV LANGUAGE)
+# ==========================================
 
 kv_design = '''
 #:import get_color_from_hex kivy.utils.get_color_from_hex
+#:import SlideTransition kivy.uix.screenmanager.SlideTransition
 
-<BoldLabel@Label>:
-    font_name: 'Poppins-Bold.ttf'
-    color: 1, 1, 1, 1
-    text_size: self.size
-    halign: 'left'
-    valign: 'middle'
-
-<RegularLabel@Label>:
-    font_name: 'Poppins-Regular.ttf'
-    color: 1, 1, 1, 1
-    text_size: self.size
-    halign: 'left'
-    valign: 'middle'
-
-<GlassCard@FloatLayout>:
-    canvas.before:
+# Stil vizual pentru feedback-ul de apăsare și starea activă (ex. lanternă pornită)
+<HitButton>:
+    canvas.after:
         Color:
-            rgba: get_color_from_hex("#ffffff22")
+            rgba: (0, 1, 0.4, 0.28) if self.debug_mode else ((1, 1, 1, 0.16) if self.state == 'down' else ((1, 0.51, 0.11, 0.22) if self.active else (0, 0, 0, 0)))
         RoundedRectangle:
             pos: self.pos
             size: self.size
-            radius: [24]
+            radius: [self.height / 2] if self.is_pill else self.radius_val
         Color:
-            rgba: get_color_from_hex("#ffffff4D")
+            rgba: get_color_from_hex("#FF821C") if self.active else (0, 0, 0, 0)
         Line:
-            rounded_rectangle: (self.x, self.y, self.width, self.height, 24)
-            width: 1.2
+            rounded_rectangle: (self.x, self.y, self.width, self.height, self.height / 2 if self.is_pill else self.radius_val[0])
+            width: 1.8
 
-FloatLayout:
-    # Fundalul principal exportat din Figma
-    Image:
-        source: 'iPhone 17 - 1.png'
-        fit_mode: "fill"
-        size_hint: 1, 1
+# Etichete Error23 afișate automat când senzorii sau camera nu sunt disponibile
+<DynamicSoundChart>:
+    Label:
+        text: "Error23" if root.error_mode else ""
+        font_name: "Poppins-SemiBold.ttf"
+        font_size: 14
+        color: get_color_from_hex("#FF821C")
         pos_hint: {'center_x': 0.5, 'center_y': 0.5}
 
-    # --- HEADER ---
-    Image:
-        source: 'game-icons_cctv-camera.png'
-        size_hint: None, None
-        size: "40dp", "40dp"
-        pos_hint: {"x": 0.08, "top": 0.96}
-        fit_mode: "contain"
+<DynamicBatteryChart>:
+    Label:
+        text: "Error23" if root.error_mode else ""
+        font_name: "Poppins-SemiBold.ttf"
+        font_size: 14
+        color: get_color_from_hex("#FF821C")
+        pos_hint: {'center_x': 0.5, 'center_y': 0.5}
 
-    BoldLabel:
-        text: "Welcome!"
-        color: get_color_from_hex("#F08B3B")
-        font_size: "34sp"
-        size_hint: 0.8, None
-        height: "40dp"
-        pos_hint: {"x": 0.08, "top": 0.90}
+<CameraFeedWidget>:
+    Label:
+        text: "Error23" if root.error_mode else ""
+        font_name: "Poppins-SemiBold.ttf"
+        font_size: 20
+        color: get_color_from_hex("#FF821C")
+        pos_hint: {'center_x': 0.5, 'center_y': 0.5}
 
-    # --- CARD PRINCIPAL (ESP32-CAM) ---
-    GlassCard:
-        size_hint: 0.84, 0.28
-        pos_hint: {"center_x": 0.5, "top": 0.83}
+# Managerul ecranelor active
+ScreenManager:
+    transition: SlideTransition(duration=0.25)
+    StartScreen:
+    HomeScreen:
+    CameraScreen:
 
-        # Bulina Live (Mutată deasupra widget-urilor copil pentru a evita eroarea)
-        canvas:
+# 1. Pagina de start
+<StartScreen>:
+    name: 'start'
+    FloatLayout:
+        CrispImage:
+            crisp_source: app.start_bg
+            fit_mode: 'fill'
+            size_hint: 1, 1
+            pos_hint: {'x': 0, 'y': 0}
+
+        # Hitbox calibrat exact pe butonul "Get Started" (X=26, Y=760, W=349, H=76)
+        HitButton:
+            is_pill: True
+            size_hint: 0.8682, 0.0870
+            pos_hint: {'x': 0.0647, 'y': 0.0435}
+            on_release: app.switch_screen('home', is_start=True)
+
+# 2. Pagina Home (status senzori + grafice live)
+<HomeScreen>:
+    name: 'home'
+    FloatLayout:
+        canvas.before:
             Color:
-                rgba: 1, 0, 0, 1
-            Ellipse:
-                pos: self.width * 0.62 + self.x, self.height * 0.82 + self.y
-                size: dp(10), dp(10)
+                rgba: 0, 0, 0, 1
+            Rectangle:
+                pos: self.pos
+                size: self.size
 
-        # Date stânga
-        BoldLabel:
-            text: "ESP32 - CAM 01"
-            font_size: "16sp"
-            size_hint: 0.5, None
-            height: "20dp"
-            pos_hint: {"x": 0.08, "top": 0.92}
-            
-        BoldLabel:
-            text: "67%"
-            font_size: "32sp"
-            size_hint: 0.5, None
-            height: "40dp"
-            pos_hint: {"x": 0.08, "top": 0.80}
+        CrispImage:
+            crisp_source: app.home_bg
+            fit_mode: 'fill'
+            size_hint: 1, 1
+            pos_hint: {'x': 0, 'y': 0}
 
-        Image:
-            source: 'basil_battery-most-outline.png'
-            size_hint: None, None
-            size: "16dp", "16dp"
-            pos_hint: {"x": 0.08, "top": 0.63}
-            
-        RegularLabel:
-            text: "Battery 18650"
-            font_size: "11sp"
-            size_hint: 0.4, None
-            height: "16dp"
-            pos_hint: {"x": 0.15, "top": 0.63}
+        # Valori dinamice în cardul principal
+        Label:
+            text: root.battery_text
+            font_name: "Poppins-Bold.ttf"
+            font_size: root.battery_font_size
+            color: 1, 1, 1, 1
+            size_hint: 0.43, None
+            height: 44
+            pos_hint: {'x': 0.082, 'center_y': 0.742}
+            text_size: self.size
+            halign: 'left'
+            valign: 'middle'
 
-        BoldLabel:
-            text: "Sound sensor"
-            font_size: "16sp"
-            size_hint: 0.5, None
-            height: "20dp"
-            pos_hint: {"x": 0.08, "top": 0.45}
+        Label:
+            text: root.sound_state_text
+            font_name: "Poppins-SemiBold.ttf"
+            font_size: 14.5
+            color: 1, 1, 1, 1
+            size_hint: 0.36, None
+            height: 24
+            pos_hint: {'x': 0.148, 'center_y': 0.636}
+            text_size: self.size
+            halign: 'left'
+            valign: 'middle'
 
-        Image:
-            source: 'akar-icons_sound-on.png'
-            size_hint: None, None
-            size: "16dp", "16dp"
-            pos_hint: {"x": 0.08, "top": 0.32}
-            
-        RegularLabel:
-            text: "Active"
-            font_size: "11sp"
-            size_hint: 0.4, None
-            height: "16dp"
-            pos_hint: {"x": 0.15, "top": 0.32}
+        Label:
+            text: root.noise_status_text
+            font_name: "Poppins-SemiBold.ttf"
+            font_size: 15.5
+            color: 1, 1, 1, 1
+            size_hint: 0.43, None
+            height: 24
+            pos_hint: {'x': 0.082, 'center_y': 0.602}
+            text_size: self.size
+            halign: 'left'
+            valign: 'middle'
 
-        RegularLabel:
-            text: "OK(Quiet)"
-            font_size: "11sp"
-            size_hint: 0.5, None
-            height: "16dp"
-            pos_hint: {"x": 0.08, "top": 0.20}
-                
-        BoldLabel:
-            text: "Live"
-            font_size: "16sp"
-            size_hint: None, None
-            size: "40dp", "20dp"
-            pos_hint: {"x": 0.67, "top": 0.92}
+        # Card stânga: grafic nivel zgomot
+        DynamicSoundChart:
+            id: sound_chart
+            size_hint: 0.32, 0.072
+            pos_hint: {'center_x': 0.243, 'y': 0.292}
 
-        # Imaginea camerei
-        Image:
-            source: 'image 1.png'
-            size_hint: 0.45, 0.65
-            pos_hint: {"right": 0.95, "y": 0.05}
-            fit_mode: "contain"
+        # Card dreapta: tensiune și grafic baterie
+        Label:
+            text: root.voltage_text
+            font_name: "Poppins-SemiBold.ttf"
+            font_size: 13
+            color: 1, 1, 1, 1
+            size_hint: 0.34, None
+            height: 22
+            pos_hint: {'x': 0.594, 'center_y': 0.382}
+            text_size: self.size
+            halign: 'left'
+            valign: 'middle'
 
-    # --- TITLU FEATURES ---
-    BoldLabel:
-        text: "Features"
-        color: get_color_from_hex("#F08B3B")
-        font_size: "28sp"
-        size_hint: 0.8, None
-        height: "40dp"
-        pos_hint: {"x": 0.08, "top": 0.52}
+        DynamicBatteryChart:
+            id: battery_chart
+            size_hint: 0.31, 0.072
+            pos_hint: {'center_x': 0.755, 'y': 0.294}
 
-    # --- CARDURI MINI ---
-    # Card Zgomot
-    GlassCard:
-        size_hint: 0.4, 0.22
-        pos_hint: {"x": 0.08, "top": 0.45}
-        
-        Image:
-            source: 'reicon_sound.png'
-            size_hint: None, None
-            size: "20dp", "20dp"
-            pos_hint: {"x": 0.1, "top": 0.9}
-            
-        BoldLabel:
-            text: "Sound sensor"
-            font_size: "11sp"
-            size_hint: 0.7, None
-            height: "20dp"
-            pos_hint: {"x": 0.28, "top": 0.9}
-            
-        RegularLabel:
-            text: "Noise level"
-            font_size: "10sp"
-            size_hint: 0.8, None
-            height: "15dp"
-            pos_hint: {"x": 0.1, "top": 0.72}
-            
-        # Grafic desenat automat
-        Widget:
-            size_hint: 1, 0.4
-            pos_hint: {"x": 0, "y": 0}
-            canvas:
-                Color:
-                    rgba: get_color_from_hex("#F08B3B")
-                Line:
-                    points: [self.x+10, self.y+20, self.x+30, self.y+40, self.x+50, self.y+25, self.x+70, self.y+55, self.x+90, self.y+35, self.x+110, self.y+15]
-                    width: 1.5
-                Ellipse:
-                    pos: self.x+7, self.y+17
-                    size: 6, 6
-                Ellipse:
-                    pos: self.x+27, self.y+37
-                    size: 6, 6
-                Ellipse:
-                    pos: self.x+47, self.y+22
-                    size: 6, 6
-                Ellipse:
-                    pos: self.x+67, self.y+52
-                    size: 6, 6
-                Ellipse:
-                    pos: self.x+87, self.y+32
-                    size: 6, 6
-                Ellipse:
-                    pos: self.x+107, self.y+12
-                    size: 6, 6
+        # Bara de navigare jos (Home = refresh date, Camera = ecran stream)
+        HitButton:
+            is_pill: True
+            size_hint: 0.1866, 0.0858
+            pos_hint: {'center_x': 0.138, 'center_y': 0.143}
+            on_release: root.trigger_fetch()
 
-    # Card Baterie
-    GlassCard:
-        size_hint: 0.4, 0.22
-        pos_hint: {"right": 0.92, "top": 0.45}
-        
-        Image:
-            source: 'energy-icons_battery-9v-20-bold.png'
-            size_hint: None, None
-            size: "20dp", "20dp"
-            pos_hint: {"x": 0.1, "top": 0.9}
-            
-        BoldLabel:
-            text: "Battery 18650"
-            font_size: "11sp"
-            size_hint: 0.7, None
-            height: "20dp"
-            pos_hint: {"x": 0.28, "top": 0.9}
-            
-        RegularLabel:
-            text: "Voltage: 3.7V"
-            font_size: "10sp"
-            size_hint: 0.8, None
-            height: "15dp"
-            pos_hint: {"x": 0.1, "top": 0.72}
-            
-        # Bare desenate automat
-        Widget:
-            size_hint: 1, 0.4
-            pos_hint: {"x": 0, "y": 0}
-            canvas:
-                Color:
-                    rgba: get_color_from_hex("#F08B3B")
-                Rectangle:
-                    pos: self.x+15, self.y+15
-                    size: 12, 25
-                Rectangle:
-                    pos: self.x+35, self.y+15
-                    size: 12, 35
-                Rectangle:
-                    pos: self.x+55, self.y+15
-                    size: 12, 55
-                Rectangle:
-                    pos: self.x+75, self.y+15
-                    size: 12, 20
-                Rectangle:
-                    pos: self.x+95, self.y+15
-                    size: 12, 30
+        HitButton:
+            is_pill: True
+            size_hint: 0.1866, 0.0858
+            pos_hint: {'center_x': 0.500, 'center_y': 0.143}
+            on_release: app.switch_screen('camera')
 
-    # --- BARA DE NAVIGARE JOS ---
-    BoxLayout:
-        orientation: 'horizontal'
-        size_hint: 0.84, 0.1
-        pos_hint: {"center_x": 0.5, "y": 0.05}
-        spacing: "30dp"
-        
-        Button:
-            background_normal: 'bxs_home.png'
-            background_down: 'bxs_home.png'
-            size_hint: None, None
-            size: "65dp", "65dp"
-            pos_hint: {"center_y": 0.5}
-            
-        Button:
-            background_normal: 'cbi_smart-camera.png'
-            background_down: 'cbi_smart-camera.png'
-            size_hint: None, None
-            size: "65dp", "65dp"
-            pos_hint: {"center_y": 0.5}
-            
-        Button:
-            background_normal: 'clarity_settings-solid.png'
-            background_down: 'clarity_settings-solid.png'
-            size_hint: None, None
-            size: "65dp", "65dp"
-            pos_hint: {"center_y": 0.5}
+# 3. Pagina Camera (stream live + buton lanternă)
+<CameraScreen>:
+    name: 'camera'
+    FloatLayout:
+        canvas.before:
+            Color:
+                rgba: 0, 0, 0, 1
+            Rectangle:
+                pos: self.pos
+                size: self.size
+
+        CrispImage:
+            crisp_source: app.camera_bg
+            fit_mode: 'fill'
+            size_hint: 1, 1
+            pos_hint: {'x': 0, 'y': 0}
+
+        # Zona de afișare video
+        CameraFeedWidget:
+            id: camera_feed
+            corner_radius: 28
+            size_hint: 0.920, 0.440
+            pos_hint: {'center_x': 0.500, 'y': 0.348}
+
+        # Mesaj temporar dacă nu răspunde LED-ul flash
+        Label:
+            text: root.flash_feedback
+            font_name: "Poppins-SemiBold.ttf"
+            font_size: 12
+            color: get_color_from_hex("#FF821C")
+            size_hint: 0.6, None
+            height: 20
+            pos_hint: {'center_x': 0.500, 'center_y': 0.328}
+
+        # Buton control lanternă
+        HitButton:
+            is_pill: True
+            active: root.flash_on
+            size_hint: 0.1866, 0.0858
+            pos_hint: {'center_x': 0.500, 'center_y': 0.268}
+            on_release: root.toggle_flash()
+
+        # Bara de navigare jos (Home = înapoi, Camera = reconectare stream)
+        HitButton:
+            is_pill: True
+            size_hint: 0.1866, 0.0858
+            pos_hint: {'center_x': 0.138, 'center_y': 0.143}
+            on_release: app.switch_screen('home')
+
+        HitButton:
+            is_pill: True
+            size_hint: 0.1866, 0.0858
+            pos_hint: {'center_x': 0.500, 'center_y': 0.143}
+            on_release: root.reconnect_stream()
 '''
 
+
+# ==========================================
+# PUNCTUL DE INTRARE AL APLICAȚIEI
+# ==========================================
+
 class ESPCameraApp(App):
+    start_bg = StringProperty(START_BG)
+    home_bg = StringProperty(HOME_BG)
+    camera_bg = StringProperty(CAMERA_BG)
+    esp32_url = StringProperty(ESP32_STATUS_URL)
+
     def build(self):
         return Builder.load_string(kv_design)
+
+    def switch_screen(self, screen_name, is_start=False):
+        """Schimbă ecranul cu slide din Start și fade discret între Home și Camera."""
+        sm = self.root
+        if sm.current == screen_name or sm.transition.is_active:
+            return
+        if is_start:
+            sm.transition = SlideTransition(direction='left', duration=0.25)
+        else:
+            sm.transition = FadeTransition(duration=0.14)
+        sm.current = screen_name
+
 
 if __name__ == '__main__':
     ESPCameraApp().run()
