@@ -4,8 +4,8 @@ import json
 import time
 import ctypes
 import threading
-import urllib.request
-from urllib.parse import urlparse
+import queue
+from backend import BabyCamBackend
 
 # Dezactivează scalarea DPI din Windows pentru randare 1:1 fără pixelare
 try:
@@ -37,11 +37,11 @@ from kivy.uix.screenmanager import Screen, SlideTransition, FadeTransition
 from kivy.graphics import Color, Line, Ellipse, RoundedRectangle
 from kivy.graphics.texture import Texture
 
-# Parametri de conexiune ESP32-CAM și opțiune debug pentru zonele de click
-ESP32_STATUS_URL = "http://192.168.4.1/status"
-ESP32_STREAM_PORT = 81
-POLL_INTERVAL_SEC = 1.0
-REQUEST_TIMEOUT_SEC = 1.2
+# Parametri de conexiune ESP32-CAM (pentru simulator: 127.0.0.1, pentru placa reala: 192.168.4.1)
+# Placa reala: 192.168.4.1 (implicit). Simulator: setati BABYCAM_HOST=127.0.0.1 inainte de pornire.
+ESP32_HOST = os.environ.get("BABYCAM_HOST", "192.168.4.1")
+ESP32_PORT = 8888
+
 DEBUG_HITBOXES = False
 
 
@@ -52,14 +52,6 @@ def resolve_asset(*candidates):
             return name
     print(f"[ATENTIE] Nu am gasit niciunul din fisierele: {candidates}")
     return candidates[0]
-
-
-def get_esp32_endpoints(status_url):
-    """Construiește URL-urile pentru stream-ul video și controlul LED-ului flash."""
-    parsed = urlparse(status_url)
-    scheme = parsed.scheme or "http"
-    host = parsed.hostname or "192.168.4.1"
-    return f"{scheme}://{host}:{ESP32_STREAM_PORT}/stream", f"{scheme}://{host}/flash"
 
 
 START_BG = resolve_asset('start_bg.png', 'iPhone 17 - 2.png')
@@ -322,7 +314,7 @@ class StartScreen(Screen):
 
 
 class HomeScreen(Screen):
-    """Citește periodic datele JSON de la ESP32-CAM și actualizează textele + graficele."""
+    """Preia periodic datele de sunet și baterie din coada backend-ului pyserial."""
     battery_text = StringProperty("Error23")
     battery_font_size = NumericProperty(23)
     sound_state_text = StringProperty("Error23")
@@ -331,35 +323,41 @@ class HomeScreen(Screen):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._is_fetching = False
-        Clock.schedule_once(lambda dt: self.trigger_fetch(), 0.2)
-        Clock.schedule_interval(lambda dt: self.trigger_fetch(), POLL_INTERVAL_SEC)
+        Clock.schedule_interval(self._poll_backend, 0.25)
 
     def trigger_fetch(self):
-        """Pornește citirea senzorilor pe un thread separat, fără a bloca interfața."""
-        if self._is_fetching:
-            return
-        self._is_fetching = True
-        url = App.get_running_app().esp32_url
-        threading.Thread(target=self._fetch_worker, args=(url,), daemon=True).start()
+        """Butonul Home din bara de jos forteaza citirea imediata."""
+        self._poll_backend(0)
 
-    def _fetch_worker(self, url):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ESP32CamApp/1.0"})
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            Clock.schedule_once(lambda dt: self._apply_sensor_data(data))
-        except Exception:
-            Clock.schedule_once(lambda dt: self._apply_error_state())
-        finally:
-            self._is_fetching = False
+    def _poll_backend(self, dt):
+        app = App.get_running_app()
+        if app is None or not hasattr(app, "backend"):
+            return
+
+        if not app.backend.connected:
+            self._apply_error_state()
+            return
+
+        # Golim coada pana la cel mai nou pachet SOUND
+        latest_data = None
+        while True:
+            try:
+                latest_data = app.backend.sensor_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        if latest_data is not None:
+            self._apply_sensor_data(latest_data)
+
+        # Alerta de plans (citita centralizat de aplicatie) are prioritate fata de nivelul curent
+        if app.alert_text:
+            self.noise_status_text = app.alert_text
 
     def _apply_sensor_data(self, data):
-        """Actualizează bateria și senzorul de zgomot pe baza răspunsului JSON."""
+        """Actualizează bateria și senzorul de zgomot pe baza datelor primite."""
         voltage = data.get("battery_voltage")
         percent = data.get("battery_percent")
 
-        # Estimează procentul din tensiune (celulă 18650: 3.0V–4.2V) dacă lipsește din JSON
         if percent is None and voltage is not None:
             percent = int(max(0, min(100, round((float(voltage) - 3.0) / 1.2 * 100))))
 
@@ -369,11 +367,12 @@ class HomeScreen(Screen):
             self.battery_font_size = 33
             self.ids.battery_chart.push_value(pct / 100.0)
         else:
-            self.battery_text = "Error23"
+            # Placa nu masoara bateria (inca): afisam N/A, nu o valoare inventata
+            self.battery_text = "N/A"
             self.battery_font_size = 23
             self.ids.battery_chart.set_error()
 
-        self.voltage_text = f"Voltage: {float(voltage):.1f}V" if voltage is not None else "Error23"
+        self.voltage_text = f"Voltage: {float(voltage):.1f}V" if voltage is not None else "Voltage: N/A"
 
         sound_active = data.get("sound_active")
         sound_level = data.get("sound_level")
@@ -393,6 +392,9 @@ class HomeScreen(Screen):
                 self.noise_status_text = "Moderate"
             else:
                 self.noise_status_text = "Loud!"
+            app = App.get_running_app()
+            if app is not None and app.alert_text:
+                self.noise_status_text = app.alert_text
             self.ids.sound_chart.push_value(lvl / 100.0)
         else:
             self.sound_state_text = "Error23"
@@ -413,17 +415,16 @@ class HomeScreen(Screen):
 
 
 class CameraScreen(Screen):
-    """Gestionează stream-ul video MJPEG și aprinderea/stingerea LED-ului flash."""
+    """Preia cel mai nou cadru JPEG din backend-ul pyserial și controlează blitz-ul."""
     flash_on = BooleanProperty(False)
     flash_feedback = StringProperty("")
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._stop_event = threading.Event()
-        self._stream_thread = None
         self._clear_feedback_ev = None
+        self._poll_ev = None
+        self._decoding = False   # un singur cadru decodat odata; cele noi asteapta in backend
 
-    # Pornește stream-ul doar cât timp ecranul Camera este vizibil
     def on_enter(self, *args):
         self.start_stream()
 
@@ -431,67 +432,75 @@ class CameraScreen(Screen):
         self.stop_stream()
 
     def start_stream(self):
-        self.stop_stream()
-        self._stop_event = threading.Event()
-        self._stream_thread = threading.Thread(
-            target=self._stream_worker, args=(self._stop_event,), daemon=True
-        )
-        self._stream_thread.start()
+        app = App.get_running_app()
+        if app and hasattr(app, "backend"):
+            app.backend.set_stream(True)
+        if self._poll_ev is None:
+            self._poll_ev = Clock.schedule_interval(self._poll_frame, 1 / 30.0)
 
     def stop_stream(self):
-        if self._stop_event:
-            self._stop_event.set()
+        if self._poll_ev is not None:
+            self._poll_ev.cancel()
+            self._poll_ev = None
+        app = App.get_running_app()
+        if app and hasattr(app, "backend"):
+            app.backend.set_stream(False)
 
     def reconnect_stream(self):
-        self.start_stream()
+        app = App.get_running_app()
+        if app and hasattr(app, "backend"):
+            app.backend.set_stream(True)
 
-    def _stream_worker(self, stop_event):
-        """Citește continuu cadre JPEG din stream-ul MJPEG al ESP32-CAM."""
-        while not stop_event.is_set():
-            app = App.get_running_app()
-            if app is None:
-                return
-            stream_url, _ = get_esp32_endpoints(app.esp32_url)
-            try:
-                req = urllib.request.Request(stream_url, headers={"User-Agent": "ESP32CamApp/1.0"})
-                with urllib.request.urlopen(req, timeout=2.0) as resp:
-                    buf = b""
-                    while not stop_event.is_set():
-                        chunk = resp.read(4096)
-                        if not chunk:
-                            break
-                        buf += chunk
-                        # Extrage fiecare cadru JPEG delimitat de markerii SOI (FFD8) și EOI (FFD9)
-                        start = buf.find(b"\xff\xd8")
-                        end = buf.find(b"\xff\xd9", start + 2) if start != -1 else -1
-                        if start != -1 and end != -1:
-                            jpg_bytes = buf[start:end + 2]
-                            buf = buf[end + 2:]
-                            self._decode_and_push(jpg_bytes)
-                        elif len(buf) > 512_000:
-                            buf = b""
-            except Exception:
-                Clock.schedule_once(lambda dt: self._set_feed_error())
-                for _ in range(15):
-                    if stop_event.is_set():
-                        return
-                    time.sleep(0.1)
+    def _poll_frame(self, dt):
+        app = App.get_running_app()
+        if app is None or not hasattr(app, "backend"):
+            return
 
-    def _decode_and_push(self, jpg_bytes):
-        """Decodifică un cadru JPEG, îl încadrează pe dimensiunea widget-ului și îl trimite în UI."""
+        if not app.backend.connected:
+            self._set_feed_error()
+            self.flash_on = False   # la deconectare placa stinge blitzul: butonul arata la fel
+            return
+
+        # Daca inca decodam cadrul anterior, nu luam altul: backend-ul pastreaza mereu doar cel mai nou
+        if self._decoding:
+            return
+
+        jpg_bytes = app.backend.get_latest_frame()
+        if not jpg_bytes:
+            return
+
         feed = self.ids.get("camera_feed")
         if feed is None:
             return
         target_w = max(64, int(feed.width))
         target_h = max(64, int(feed.height))
+        self._decoding = True
+        threading.Thread(
+            target=self._decode_worker, args=(jpg_bytes, target_w, target_h), daemon=True
+        ).start()
+
+    def _decode_worker(self, jpg_bytes, target_w, target_h):
+        """Decodifică JPEG-ul pe un fir separat, ca interfața să nu se blocheze."""
         try:
-            pil_img = PILImage.open(io.BytesIO(jpg_bytes)).convert("RGBA")
-            pil_img = ImageOps.fit(pil_img, (target_w, target_h), method=PILImage.Resampling.LANCZOS)
+            pil_img = PILImage.open(io.BytesIO(jpg_bytes))
+            pil_img.draft("RGB", (target_w, target_h))   # decodare JPEG direct la o rezolutie apropiata (mai rapid)
+            pil_img = pil_img.convert("RGBA")
+            pil_img = ImageOps.fit(pil_img, (target_w, target_h), method=PILImage.Resampling.BILINEAR)
             pil_img = pil_img.transpose(PILImage.FLIP_TOP_BOTTOM)
             raw = pil_img.tobytes()
-            Clock.schedule_once(lambda dt, b=raw, w=target_w, h=target_h: feed.update_frame(b, w, h))
-        except Exception:
-            pass
+            Clock.schedule_once(lambda dt: self._push_frame(raw, target_w, target_h))
+        except Exception as e:
+            print(f"[camera] cadru invalid: {e!r}")
+            self._decoding = False
+
+    def _push_frame(self, raw, w, h):
+        """Rulează pe firul interfeței: doar copiază pixelii gata pregătiți în textură."""
+        self._decoding = False
+        if self._poll_ev is None:      # am parasit ecranul intre timp
+            return
+        feed = self.ids.get("camera_feed")
+        if feed is not None:
+            feed.update_frame(raw, w, h)
 
     def _set_feed_error(self):
         feed = self.ids.get("camera_feed")
@@ -499,20 +508,16 @@ class CameraScreen(Screen):
             feed.set_error()
 
     def toggle_flash(self):
-        """Trimite comanda HTTP de pornire/oprire pentru LED-ul flash."""
+        """Trimite comanda binară FLASH prin pyserial și așteaptă ACK."""
         target_state = not self.flash_on
-        _, flash_base = get_esp32_endpoints(App.get_running_app().esp32_url)
-        url = f"{flash_base}?state={'on' if target_state else 'off'}"
-        threading.Thread(target=self._flash_worker, args=(url, target_state), daemon=True).start()
+        threading.Thread(target=self._flash_worker, args=(target_state,), daemon=True).start()
 
-    def _flash_worker(self, url, target_state):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ESP32CamApp/1.0"})
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC):
-                pass
-            Clock.schedule_once(lambda dt: self._apply_flash_result(True, target_state))
-        except Exception:
-            Clock.schedule_once(lambda dt: self._apply_flash_result(False, False))
+    def _flash_worker(self, target_state):
+        app = App.get_running_app()
+        ok = False
+        if app and hasattr(app, "backend"):
+            ok = app.backend.set_flash(target_state, intensity=220, timeout=1.5)
+        Clock.schedule_once(lambda dt: self._apply_flash_result(ok, target_state))
 
     def _apply_flash_result(self, ok, new_state):
         if ok:
@@ -715,7 +720,7 @@ ScreenManager:
 
         # Mesaj temporar dacă nu răspunde LED-ul flash
         Label:
-            text: root.flash_feedback
+            text: root.flash_feedback if root.flash_feedback else app.alert_text
             font_name: "Poppins-SemiBold.ttf"
             font_size: 12
             color: get_color_from_hex("#FF821C")
@@ -754,10 +759,34 @@ class ESPCameraApp(App):
     start_bg = StringProperty(START_BG)
     home_bg = StringProperty(HOME_BG)
     camera_bg = StringProperty(CAMERA_BG)
-    esp32_url = StringProperty(ESP32_STATUS_URL)
+    alert_text = StringProperty("")   # "CRYING!" cat timp alerta e activa, altfel ""
+
+    ALERT_SHOW_SEC = 10.0
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.backend = BabyCamBackend(host=ESP32_HOST, port=ESP32_PORT)
 
     def build(self):
+        self._alert_until = 0.0
+        self.backend.start()
+        Clock.schedule_interval(self._poll_alerts, 0.25)
         return Builder.load_string(kv_design)
+
+    def _poll_alerts(self, dt):
+        """Citește alertele de plâns din backend indiferent de ecranul deschis."""
+        try:
+            while True:
+                self.backend.alert_queue.get_nowait()
+                self._alert_until = time.monotonic() + self.ALERT_SHOW_SEC
+        except queue.Empty:
+            pass
+        if not self.backend.connected:
+            self._alert_until = 0.0
+        self.alert_text = "CRYING!" if time.monotonic() < self._alert_until else ""
+
+    def on_stop(self):
+        self.backend.stop()
 
     def switch_screen(self, screen_name, is_start=False):
         """Schimbă ecranul cu slide din Start și fade discret între Home și Camera."""

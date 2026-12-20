@@ -85,7 +85,7 @@ class MockESP32Handler(socketserver.BaseRequestHandler):
                         if pwd == EXPECTED_PASSWORD:
                             authenticated = True
                             print("[SIMULATOR] Parola AUTH corecta -> trimit HELLO")
-                            self.request.sendall(pack_message(MSG_HELLO, b"v1.0-sim"))
+                            self.request.sendall(pack_message(MSG_HELLO, b"v1.0-sim;CAM-SIM1"))
                         else:
                             print("[SIMULATOR] Parola AUTH gresita! Inchid conexiunea.")
                             return

@@ -50,6 +50,10 @@ class BabyCamBackend:
         self.connected = False
         self._stream_requested = False
 
+        # Identitatea camerei, primita in HELLO ("v1.1;CAM-3F1A")
+        self.camera_fw = None
+        self.camera_serial = None
+
         # Cozi thread-safe catre UI-ul Kivy
         self.latest_frame = None
         self._frame_lock = threading.Lock()
@@ -120,7 +124,9 @@ class BabyCamBackend:
         """Bucla principala: conectare, autentificare, citire pachete si reconectare automata."""
         while not self._stop_event.is_set():
             try:
+                print(f"[backend] ma conectez la {self.url} ...")
                 ser = serial.serial_for_url(self.url, timeout=0.5, write_timeout=1.0)
+                print("[backend] conexiune TCP deschisa, trimit AUTH")
                 with self._write_lock:
                     self._ser = ser
 
@@ -151,7 +157,9 @@ class BabyCamBackend:
                         if now - last_rx > 6.0:
                             raise serial.SerialException("Heartbeat timeout")
 
-            except Exception:
+            except Exception as e:
+                if not self._stop_event.is_set():   # la inchiderea aplicatiei nu e o eroare
+                    print(f"[backend] conexiune pierduta: {e!r} -> reincerc in 1.5 s")
                 self._close_serial()
                 with self._frame_lock:
                     self.latest_frame = None
@@ -196,7 +204,12 @@ class BabyCamBackend:
 
     def _handle_packet(self, msg_type: int, payload: bytes):
         if msg_type == MSG_HELLO:
+            text = payload.decode("utf-8", errors="ignore")
+            parts = text.split(";")
+            self.camera_fw = parts[0] or None
+            self.camera_serial = parts[1] if len(parts) > 1 and parts[1] else None
             self.connected = True
+            print(f"[backend] HELLO primit: firmware {self.camera_fw}, camera {self.camera_serial}")
             # Daca utilizatorul era deja in ecranul Camera, repornim stream-ul
             if self._stream_requested:
                 self.set_stream(True)
@@ -211,8 +224,9 @@ class BabyCamBackend:
             # Format payload SOUND: 1 byte nivel sunet (0-100), optional 1 byte baterie (0-100) + 2 bytes tensiune*100
             if len(payload) >= 1:
                 sound_level = float(payload[0])
-                battery_pct = int(payload[1]) if len(payload) >= 2 else 85
-                voltage = (struct.unpack_from("<H", payload, 2)[0] / 100.0) if len(payload) >= 4 else 3.9
+                # Fara valori de la placa nu inventam bateria: None = necunoscut
+                battery_pct = int(payload[1]) if len(payload) >= 2 else None
+                voltage = (struct.unpack_from("<H", payload, 2)[0] / 100.0) if len(payload) >= 4 else None
 
                 data = {
                     "sound_active": True,
