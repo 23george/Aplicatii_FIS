@@ -85,7 +85,9 @@ class MockESP32Handler(socketserver.BaseRequestHandler):
                         if pwd == EXPECTED_PASSWORD:
                             authenticated = True
                             print("[SIMULATOR] Parola AUTH corecta -> trimit HELLO")
-                            self.request.sendall(pack_message(MSG_HELLO, b"v1.0-sim;CAM-SIM1"))
+                            # Acelasi format ca firmware-ul v1.2; IP-ul de acasa ramane gol,
+                            # ca aplicatia sa nu retina 127.0.0.1 drept adresa camerei
+                            self.request.sendall(pack_message(MSG_HELLO, b"v1.2-sim;CAM-SIM1;"))
                         else:
                             print("[SIMULATOR] Parola AUTH gresita! Inchid conexiunea.")
                             return
@@ -118,14 +120,14 @@ class MockESP32Handler(socketserver.BaseRequestHandler):
                     sound_payload = struct.pack("<BBH", sound_lvl, battery_pct, voltage_centi)
                     self.request.sendall(pack_message(MSG_SOUND, sound_payload))
 
-                # 4. Daca ecranul Camera e deschis, trimitem ~12 cadre JPEG pe secunda
-                if streaming and (now - last_frame >= 0.08):
+                # 4. Daca ecranul Camera e deschis, trimitem ~15 cadre JPEG pe secunda (ca placa)
+                if streaming and (now - last_frame >= 0.066):
                     last_frame = now
                     frame_idx += 1
                     jpg = generate_test_jpeg(frame_idx, flash_on, sound_lvl)
                     self.request.sendall(pack_message(MSG_FRAME, jpg))
 
-        except (ConnectionResetError, BrokenPipeError):
+        except ConnectionError:   # include si ConnectionAbortedError (Windows, la inchiderea aplicatiei)
             pass
         finally:
             print("[SIMULATOR] Aplicatia s-a deconectat.")

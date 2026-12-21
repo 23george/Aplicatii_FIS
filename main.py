@@ -7,7 +7,6 @@ import threading
 import queue
 from backend import BabyCamBackend
 
-# Dezactivează scalarea DPI din Windows pentru randare 1:1 fără pixelare
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
@@ -16,7 +15,6 @@ except Exception:
     except Exception:
         pass
 
-# Configurare dimensiune fixă fereastră (raport 402:874 din Figma)
 from kivy.config import Config
 Config.set('graphics', 'width', '368')
 Config.set('graphics', 'height', '800')
@@ -36,17 +34,17 @@ from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.screenmanager import Screen, SlideTransition, FadeTransition
 from kivy.graphics import Color, Line, Ellipse, RoundedRectangle
 from kivy.graphics.texture import Texture
+from kivy.storage.jsonstore import JsonStore
 
-# Parametri de conexiune ESP32-CAM (pentru simulator: 127.0.0.1, pentru placa reala: 192.168.4.1)
-# Placa reala: 192.168.4.1 (implicit). Simulator: setati BABYCAM_HOST=127.0.0.1 inainte de pornire.
-ESP32_HOST = os.environ.get("BABYCAM_HOST", "192.168.4.1")
+ESP32_HOST = os.environ.get("BABYCAM_HOST")
+CAMERA_MDNS_HOST = "babycam.local"
+CAMERA_AP_HOST = "192.168.4.1"
 ESP32_PORT = 8888
 
 DEBUG_HITBOXES = False
 
 
 def resolve_asset(*candidates):
-    """Returnează primul fișier de imagine găsit din lista de variante."""
     for name in candidates:
         if os.path.exists(name):
             return name
@@ -59,12 +57,7 @@ HOME_BG = resolve_asset('home_bg (1).png', 'home_bg.png', 'fundal1.png')
 CAMERA_BG = resolve_asset('camera_bg.png')
 
 
-# ==========================================
-# WIDGET-URI GRAFICE PERSONALIZATE
-# ==========================================
-
 class CrispImage(Image):
-    """Redimensionează imaginile de fundal cu Pillow (Lanczos) la rezoluția exactă a ferestrei."""
     crisp_source = StringProperty("")
 
     def __init__(self, **kwargs):
@@ -87,7 +80,6 @@ class CrispImage(Image):
 
 
 class HitButton(ButtonBehavior, Widget):
-    """Zonă tactilă transparentă plasată peste butoanele desenate în Figma."""
     radius_val = ListProperty([24])
     is_pill = BooleanProperty(False)
     active = BooleanProperty(False)
@@ -95,7 +87,6 @@ class HitButton(ButtonBehavior, Widget):
 
 
 class CameraFeedWidget(FloatLayout):
-    """Afișează cadrele primite din stream-ul MJPEG într-un chenar cu colțuri rotunjite."""
     error_mode = BooleanProperty(True)
     corner_radius = NumericProperty(28)
 
@@ -141,7 +132,6 @@ class CameraFeedWidget(FloatLayout):
 
 
 class DynamicSoundChart(FloatLayout):
-    """Grafic animat (60 FPS) cu curbă lină pentru nivelul de zgomot citit de pe cameră."""
     error_mode = BooleanProperty(True)
 
     def __init__(self, **kwargs):
@@ -182,7 +172,6 @@ class DynamicSoundChart(FloatLayout):
             self.update_canvas()
 
     def _catmull_rom(self, coords, subdivisions=10):
-        """Interpolează punctele într-o curbă lină între valorile senzorului."""
         smooth = []
         n = len(coords)
         y_min = self.y + 5
@@ -240,7 +229,6 @@ class DynamicSoundChart(FloatLayout):
 
 
 class DynamicBatteryChart(FloatLayout):
-    """Grafic animat (60 FPS) cu 5 bare rotunjite pentru istoricul nivelului bateriei."""
     error_mode = BooleanProperty(True)
 
     def __init__(self, **kwargs):
@@ -297,24 +285,17 @@ class DynamicBatteryChart(FloatLayout):
             peak_idx = self.currents.index(max(self.currents))
 
             for i in range(self.num_bars):
-                # Evidențiază cea mai mare bară cu portocaliu mai aprins
                 Color(rgba=get_color_from_hex("#FF821C" if i == peak_idx else "#D98236"))
                 x = self.x + i * (bar_width + gap)
                 bar_h = max(8, self.currents[i] * self.height)
                 RoundedRectangle(pos=(x, self.y), size=(bar_width, bar_h), radius=[5, 5, 2, 2])
 
 
-# ==========================================
-# ECRANELE APLICAȚIEI (LOGICA PYTHON)
-# ==========================================
-
 class StartScreen(Screen):
-    """Ecranul inițial de bun venit (Get Started)."""
     pass
 
 
 class HomeScreen(Screen):
-    """Preia periodic datele de sunet și baterie din coada backend-ului pyserial."""
     battery_text = StringProperty("Error23")
     battery_font_size = NumericProperty(23)
     sound_state_text = StringProperty("Error23")
@@ -326,7 +307,6 @@ class HomeScreen(Screen):
         Clock.schedule_interval(self._poll_backend, 0.25)
 
     def trigger_fetch(self):
-        """Butonul Home din bara de jos forteaza citirea imediata."""
         self._poll_backend(0)
 
     def _poll_backend(self, dt):
@@ -338,7 +318,6 @@ class HomeScreen(Screen):
             self._apply_error_state()
             return
 
-        # Golim coada pana la cel mai nou pachet SOUND
         latest_data = None
         while True:
             try:
@@ -349,12 +328,10 @@ class HomeScreen(Screen):
         if latest_data is not None:
             self._apply_sensor_data(latest_data)
 
-        # Alerta de plans (citita centralizat de aplicatie) are prioritate fata de nivelul curent
         if app.alert_text:
             self.noise_status_text = app.alert_text
 
     def _apply_sensor_data(self, data):
-        """Actualizează bateria și senzorul de zgomot pe baza datelor primite."""
         voltage = data.get("battery_voltage")
         percent = data.get("battery_percent")
 
@@ -367,7 +344,6 @@ class HomeScreen(Screen):
             self.battery_font_size = 33
             self.ids.battery_chart.push_value(pct / 100.0)
         else:
-            # Placa nu masoara bateria (inca): afisam N/A, nu o valoare inventata
             self.battery_text = "N/A"
             self.battery_font_size = 23
             self.ids.battery_chart.set_error()
@@ -402,7 +378,6 @@ class HomeScreen(Screen):
             self.ids.sound_chart.set_error()
 
     def _apply_error_state(self):
-        """Afișează Error23 peste tot când camera nu răspunde."""
         self.battery_text = "Error23"
         self.battery_font_size = 23
         self.sound_state_text = "Error23"
@@ -415,7 +390,6 @@ class HomeScreen(Screen):
 
 
 class CameraScreen(Screen):
-    """Preia cel mai nou cadru JPEG din backend-ul pyserial și controlează blitz-ul."""
     flash_on = BooleanProperty(False)
     flash_feedback = StringProperty("")
 
@@ -423,7 +397,7 @@ class CameraScreen(Screen):
         super().__init__(**kwargs)
         self._clear_feedback_ev = None
         self._poll_ev = None
-        self._decoding = False   # un singur cadru decodat odata; cele noi asteapta in backend
+        self._decoding = False
 
     def on_enter(self, *args):
         self.start_stream()
@@ -458,10 +432,9 @@ class CameraScreen(Screen):
 
         if not app.backend.connected:
             self._set_feed_error()
-            self.flash_on = False   # la deconectare placa stinge blitzul: butonul arata la fel
+            self.flash_on = False
             return
 
-        # Daca inca decodam cadrul anterior, nu luam altul: backend-ul pastreaza mereu doar cel mai nou
         if self._decoding:
             return
 
@@ -480,10 +453,9 @@ class CameraScreen(Screen):
         ).start()
 
     def _decode_worker(self, jpg_bytes, target_w, target_h):
-        """Decodifică JPEG-ul pe un fir separat, ca interfața să nu se blocheze."""
         try:
             pil_img = PILImage.open(io.BytesIO(jpg_bytes))
-            pil_img.draft("RGB", (target_w, target_h))   # decodare JPEG direct la o rezolutie apropiata (mai rapid)
+            pil_img.draft("RGB", (target_w, target_h))
             pil_img = pil_img.convert("RGBA")
             pil_img = ImageOps.fit(pil_img, (target_w, target_h), method=PILImage.Resampling.BILINEAR)
             pil_img = pil_img.transpose(PILImage.FLIP_TOP_BOTTOM)
@@ -494,9 +466,8 @@ class CameraScreen(Screen):
             self._decoding = False
 
     def _push_frame(self, raw, w, h):
-        """Rulează pe firul interfeței: doar copiază pixelii gata pregătiți în textură."""
         self._decoding = False
-        if self._poll_ev is None:      # am parasit ecranul intre timp
+        if self._poll_ev is None:
             return
         feed = self.ids.get("camera_feed")
         if feed is not None:
@@ -508,7 +479,6 @@ class CameraScreen(Screen):
             feed.set_error()
 
     def toggle_flash(self):
-        """Trimite comanda binară FLASH prin pyserial și așteaptă ACK."""
         target_state = not self.flash_on
         threading.Thread(target=self._flash_worker, args=(target_state,), daemon=True).start()
 
@@ -531,15 +501,10 @@ class CameraScreen(Screen):
             self._clear_feedback_ev = Clock.schedule_once(lambda dt: setattr(self, 'flash_feedback', ''), 2.0)
 
 
-# ==========================================
-# DEFINIȚIA INTERFEȚEI (KV LANGUAGE)
-# ==========================================
-
 kv_design = '''
 #:import get_color_from_hex kivy.utils.get_color_from_hex
 #:import SlideTransition kivy.uix.screenmanager.SlideTransition
 
-# Stil vizual pentru feedback-ul de apăsare și starea activă (ex. lanternă pornită)
 <HitButton>:
     canvas.after:
         Color:
@@ -554,7 +519,6 @@ kv_design = '''
             rounded_rectangle: (self.x, self.y, self.width, self.height, self.height / 2 if self.is_pill else self.radius_val[0])
             width: 1.8
 
-# Etichete Error23 afișate automat când senzorii sau camera nu sunt disponibile
 <DynamicSoundChart>:
     Label:
         text: "Error23" if root.error_mode else ""
@@ -579,14 +543,12 @@ kv_design = '''
         color: get_color_from_hex("#FF821C")
         pos_hint: {'center_x': 0.5, 'center_y': 0.5}
 
-# Managerul ecranelor active
 ScreenManager:
     transition: SlideTransition(duration=0.25)
     StartScreen:
     HomeScreen:
     CameraScreen:
 
-# 1. Pagina de start
 <StartScreen>:
     name: 'start'
     FloatLayout:
@@ -596,14 +558,12 @@ ScreenManager:
             size_hint: 1, 1
             pos_hint: {'x': 0, 'y': 0}
 
-        # Hitbox calibrat exact pe butonul "Get Started" (X=26, Y=760, W=349, H=76)
         HitButton:
             is_pill: True
             size_hint: 0.8682, 0.0870
             pos_hint: {'x': 0.0647, 'y': 0.0435}
             on_release: app.switch_screen('home', is_start=True)
 
-# 2. Pagina Home (status senzori + grafice live)
 <HomeScreen>:
     name: 'home'
     FloatLayout:
@@ -620,7 +580,6 @@ ScreenManager:
             size_hint: 1, 1
             pos_hint: {'x': 0, 'y': 0}
 
-        # Valori dinamice în cardul principal
         Label:
             text: root.battery_text
             font_name: "Poppins-Bold.ttf"
@@ -657,13 +616,11 @@ ScreenManager:
             halign: 'left'
             valign: 'middle'
 
-        # Card stânga: grafic nivel zgomot
         DynamicSoundChart:
             id: sound_chart
             size_hint: 0.32, 0.072
             pos_hint: {'center_x': 0.243, 'y': 0.292}
 
-        # Card dreapta: tensiune și grafic baterie
         Label:
             text: root.voltage_text
             font_name: "Poppins-SemiBold.ttf"
@@ -681,7 +638,6 @@ ScreenManager:
             size_hint: 0.31, 0.072
             pos_hint: {'center_x': 0.755, 'y': 0.294}
 
-        # Bara de navigare jos (Home = refresh date, Camera = ecran stream)
         HitButton:
             is_pill: True
             size_hint: 0.1866, 0.0858
@@ -694,7 +650,6 @@ ScreenManager:
             pos_hint: {'center_x': 0.500, 'center_y': 0.143}
             on_release: app.switch_screen('camera')
 
-# 3. Pagina Camera (stream live + buton lanternă)
 <CameraScreen>:
     name: 'camera'
     FloatLayout:
@@ -711,14 +666,12 @@ ScreenManager:
             size_hint: 1, 1
             pos_hint: {'x': 0, 'y': 0}
 
-        # Zona de afișare video
         CameraFeedWidget:
             id: camera_feed
             corner_radius: 28
             size_hint: 0.920, 0.440
             pos_hint: {'center_x': 0.500, 'y': 0.348}
 
-        # Mesaj temporar dacă nu răspunde LED-ul flash
         Label:
             text: root.flash_feedback if root.flash_feedback else app.alert_text
             font_name: "Poppins-SemiBold.ttf"
@@ -728,7 +681,6 @@ ScreenManager:
             height: 20
             pos_hint: {'center_x': 0.500, 'center_y': 0.328}
 
-        # Buton control lanternă
         HitButton:
             is_pill: True
             active: root.flash_on
@@ -736,7 +688,6 @@ ScreenManager:
             pos_hint: {'center_x': 0.500, 'center_y': 0.268}
             on_release: root.toggle_flash()
 
-        # Bara de navigare jos (Home = înapoi, Camera = reconectare stream)
         HitButton:
             is_pill: True
             size_hint: 0.1866, 0.0858
@@ -751,21 +702,24 @@ ScreenManager:
 '''
 
 
-# ==========================================
-# PUNCTUL DE INTRARE AL APLICAȚIEI
-# ==========================================
-
 class ESPCameraApp(App):
     start_bg = StringProperty(START_BG)
     home_bg = StringProperty(HOME_BG)
     camera_bg = StringProperty(CAMERA_BG)
-    alert_text = StringProperty("")   # "CRYING!" cat timp alerta e activa, altfel ""
+    alert_text = StringProperty("")
 
     ALERT_SHOW_SEC = 10.0
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.backend = BabyCamBackend(host=ESP32_HOST, port=ESP32_PORT)
+        self._store = JsonStore(os.path.join(self.user_data_dir, "babycam.json"))
+        self._saved_ip = self._store.get("camera").get("lan_ip") if self._store.exists("camera") else None
+        if ESP32_HOST:
+            hosts = [ESP32_HOST]
+        else:
+            hosts = [h for h in (self._saved_ip, CAMERA_MDNS_HOST, CAMERA_AP_HOST) if h]
+        print(f"[app] adrese de incercat pentru camera: {', '.join(hosts)}")
+        self.backend = BabyCamBackend(hosts=hosts, port=ESP32_PORT)
 
     def build(self):
         self._alert_until = 0.0
@@ -774,7 +728,6 @@ class ESPCameraApp(App):
         return Builder.load_string(kv_design)
 
     def _poll_alerts(self, dt):
-        """Citește alertele de plâns din backend indiferent de ecranul deschis."""
         try:
             while True:
                 self.backend.alert_queue.get_nowait()
@@ -784,12 +737,19 @@ class ESPCameraApp(App):
         if not self.backend.connected:
             self._alert_until = 0.0
         self.alert_text = "CRYING!" if time.monotonic() < self._alert_until else ""
+        self._remember_camera_ip()
+
+    def _remember_camera_ip(self):
+        ip = self.backend.camera_lan_ip
+        if ip and ip != self._saved_ip:
+            self._saved_ip = ip
+            self._store.put("camera", lan_ip=ip, serial=self.backend.camera_serial or "")
+            print(f"[app] retin adresa camerei din reteaua de acasa: {ip}")
 
     def on_stop(self):
         self.backend.stop()
 
     def switch_screen(self, screen_name, is_start=False):
-        """Schimbă ecranul cu slide din Start și fade discret între Home și Camera."""
         sm = self.root
         if sm.current == screen_name or sm.transition.is_active:
             return

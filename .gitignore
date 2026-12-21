@@ -1,2 +1,4 @@
 .buildozer/
 bin/
+__pycache__/
+simulator_camera.py
